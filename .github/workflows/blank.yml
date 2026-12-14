@@ -1,39 +1,47 @@
-name: Build Grace Launcher APK (official source)
+name: Build Grace Launcher APK
 
 on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: 'GraceLauncher branch, tag, or commit to build'
+        description: 'Official GraceLauncher branch, tag, or commit to build'
         required: true
         default: 'master'
         type: string
+
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
     paths:
       - '.github/workflows/blank.yml'
-      - '.github/workflows/grace-launcher-upstream-build-fixed.yml'
 
 permissions:
   contents: read
 
 concurrency:
-  group: grace-launcher-upstream-${{ github.ref }}
+  group: grace-launcher-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build Grace Launcher Debug APK
+    name: Build official Grace Launcher debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+
+    env:
+      JAVA_VERSION: '21'
+      ANDROID_PLATFORM: 'android-37'
+      ANDROID_BUILD_TOOLS: '36.1.0'
 
     steps:
       - name: Checkout official Grace Launcher source
         uses: actions/checkout@v7
         with:
           repository: Galaxy-rio/GraceLauncher
-          ref: ${{ inputs.source_ref || 'master' }}
+          ref: ${{ github.event.inputs.source_ref || 'master' }}
           path: source
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Set up JDK 21
@@ -42,115 +50,125 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: gradle
-          cache-dependency-path: |
-            source/**/*.gradle
-            source/**/*.gradle.kts
-            source/gradle/wrapper/gradle-wrapper.properties
-            source/gradle/libs.versions.toml
 
-      - name: Set up Android SDK and accept licenses
+      - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v4
         with:
+          packages: ''
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
-          packages: ''
 
-      - name: Install Grace Launcher SDK requirements
+      # Run sdkmanager in non-interactive mode so the workflow cannot stop
+      # at an "Accept? (y/N)" prompt while installing SDK packages.
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: |
+          set -eu
+          yes | sdkmanager --licenses
+
+      - name: Install required Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
           sdkmanager --install \
             "platform-tools" \
-            "platforms;android-37" \
-            "build-tools;36.1.0"
+            "platforms;${ANDROID_PLATFORM}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}"
 
-      - name: Validate checked-out Android project
+      - name: Verify source project and build tools
         shell: bash
         run: |
           set -euo pipefail
-          test -f source/gradlew || { echo 'ERROR: official source checkout has no gradlew'; exit 1; }
-          test -f source/settings.gradle.kts -o -f source/settings.gradle || { echo 'ERROR: settings.gradle(.kts) not found in official source'; exit 1; }
-          test -d source/app || { echo 'ERROR: app module not found in official source'; exit 1; }
-          test -f source/gradle/wrapper/gradle-wrapper.properties || { echo 'ERROR: Gradle wrapper properties missing'; exit 1; }
+          echo '--- Java ---'
+          java --version
+          echo '--- Gradle wrapper ---'
+          test -f source/gradlew
+          test -f source/gradle/wrapper/gradle-wrapper.properties
+          test -f source/settings.gradle.kts
+          test -f source/app/build.gradle.kts
           chmod +x source/gradlew
-          echo 'Official Grace Launcher project structure validated.'
-
-      - name: Show build environment
-        shell: bash
-        run: |
-          java -version
+          echo '--- Android SDK ---'
           sdkmanager --list_installed
-          cd source
-          ./gradlew --version
+          echo '--- Project files ---'
+          ls -la source
 
-      - name: Build debug APK
-        id: gradle
-        continue-on-error: true
+      - name: Build Grace Launcher debug APK
+        id: build
         shell: bash
         run: |
-          set -o pipefail
-          mkdir -p build-diagnostics
+          set -euo pipefail
           cd source
-          ./gradlew --no-daemon --stacktrace --warning-mode all :app:assembleDebug 2>&1 | tee ../build-diagnostics/gradle-build.log
-
-      - name: Collect build diagnostics
-        if: always()
-        shell: bash
-        run: |
-          mkdir -p build-diagnostics
-          {
-            echo "Repository: Galaxy-rio/GraceLauncher"
-            echo "Source ref: ${{ inputs.source_ref || 'master' }}"
-            echo "Workflow repository: $GITHUB_REPOSITORY"
-            echo "Commit that triggered workflow: $GITHUB_SHA"
-            echo "Runner: $RUNNER_OS"
-            echo
-            java -version 2>&1 || true
-            echo
-            sdkmanager --list_installed 2>&1 || true
-            echo
-            (cd source && ./gradlew --version) 2>&1 || true
-          } > build-diagnostics/environment.txt
-          if [ -d source/app/build/reports ]; then
-            cp -R source/app/build/reports build-diagnostics/app-reports
-          fi
-          find source/app/build -maxdepth 6 -type f \( -name '*.apk' -o -name '*.txt' -o -name '*.html' \) -print 2>/dev/null > build-diagnostics/build-files.txt || true
+          ./gradlew --no-daemon --stacktrace --warning-mode all :app:assembleDebug 2>&1 | tee ../gradle-build.log
 
       - name: Verify and prepare APK
-        if: steps.gradle.outcome == 'success'
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p output
-          mapfile -t apks < <(find source/app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print)
-          if [ "${#apks[@]}" -eq 0 ]; then
-            echo 'ERROR: Gradle completed but no debug APK was found.'
-            exit 1
+          mkdir -p artifacts
+          APK='source/app/build/outputs/apk/debug/app-debug.apk'
+
+          if [[ -s "$APK" ]]; then
+            cp "$APK" artifacts/GraceLauncher-debug.apk
+            (
+              cd artifacts
+              sha256sum GraceLauncher-debug.apk > SHA256SUMS.txt
+            )
+            echo 'APK_CREATED=true' >> "$GITHUB_ENV"
+            echo 'APK successfully copied to artifacts/GraceLauncher-debug.apk'
+          else
+            echo 'APK_CREATED=false' >> "$GITHUB_ENV"
+            echo 'APK was not found. Build diagnostics follow.'
           fi
-          cp "${apks[@]}" output/
-          cd output
-          sha256sum *.apk > SHA256SUMS.txt
-          ls -lh
 
-      - name: Upload debug APK
-        if: steps.gradle.outcome == 'success'
-        uses: actions/upload-artifact@v6
-        with:
-          name: grace-launcher-debug-apk
-          path: output/*
-          if-no-files-found: error
-          retention-days: 14
+          echo '--- APK files ---'
+          find source -type f -name '*.apk' -print 2>/dev/null || true
+          echo '--- Build reports ---'
+          find source -type f \( -path '*/build/reports/*' -o -name '*-report.html' \) -print 2>/dev/null | head -200 || true
 
-      - name: Upload diagnostics
+      - name: Upload APK and build diagnostics
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: grace-launcher-build-diagnostics
-          path: build-diagnostics/
+          name: GraceLauncher-debug-${{ github.run_number }}
+          path: |
+            artifacts/
+            gradle-build.log
+            source/app/build/reports/
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14
 
-      - name: Mark workflow failed if Gradle build failed
-        if: steps.gradle.outcome != 'success'
+      - name: Write workflow summary
+        if: always()
         shell: bash
-        run: exit 1
+        run: |
+          {
+            echo '## Grace Launcher APK build'
+            echo
+            echo "- Source: [Galaxy-rio/GraceLauncher](https://github.com/Galaxy-rio/GraceLauncher)"
+            echo "- Source ref: \`${{ github.event.inputs.source_ref || 'master' }}\`"
+            echo "- Java: ${JAVA_VERSION}"
+            echo "- Android SDK: ${ANDROID_PLATFORM}"
+            echo "- Build Tools: ${ANDROID_BUILD_TOOLS}"
+            echo
+            if [[ "${APK_CREATED:-false}" == 'true' ]]; then
+              echo '### Result: APK created'
+              echo
+              echo 'Artifact: `GraceLauncher-debug-<run number>`'
+              echo 'File: `GraceLauncher-debug.apk`'
+              echo 'Checksum: `SHA256SUMS.txt`'
+            else
+              echo '### Result: APK was not created'
+              echo
+              echo 'Open the uploaded `gradle-build.log` and build reports to inspect the failure.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail workflow when APK is missing
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${APK_CREATED:-false}" != 'true' ]]; then
+            echo 'Grace Launcher APK build did not produce an APK.'
+            exit 1
+          fi
