@@ -42,7 +42,7 @@ on:
       - main
       - master
     paths:
-      - '.github/workflows/build-apk.yml'
+      - '.github/workflows/build-apk*.yml'
       - '*.zip'
       - 'app/**'
       - 'gradle/**'
@@ -76,6 +76,11 @@ jobs:
       SOURCE_DIR: '_extracted_src'
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
       - name: Initialize diagnostics
         shell: bash
         run: |
@@ -83,15 +88,11 @@ jobs:
           mkdir -p artifacts/apk artifacts/diagnostics
           : > gradle-build.log
 
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-
       - name: Locate or auto-extract source ZIP (no manual unzip needed)
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p artifacts/apk artifacts/diagnostics
 
           PROJECT_DIR=""
           SOURCE_DESC=""
@@ -429,7 +430,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG_NAME="v${APP_VERSION:-1.3.1}-build-${GITHUB_RUN_NUMBER}"
+          TAG_NAME="v${APP_VERSION:-1.3.1}-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT:-1}"
           RELEASE_TITLE="${CUSTOM_APP_NAME} v${APP_VERSION:-1.3.1} (${BUILD_TYPE} #${GITHUB_RUN_NUMBER})"
           gh release create "${TAG_NAME}" \
             "${APK_PATH}" \
