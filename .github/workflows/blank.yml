@@ -1,220 +1,501 @@
-name: Build Grace Launcher APK
+name: Build My Offline Launcher APK
 
 on:
   workflow_dispatch:
     inputs:
-      source_ref:
-        description: 'Official GraceLauncher branch, tag, or commit to build'
+      app_name:
+        description: 'Apne app ka naam (e.g. My Launcher)'
         required: true
-        default: 'master'
+        default: 'My Launcher'
         type: string
+      app_id:
+        description: 'Custom Package ID (e.g. com.custom.mylauncher)'
+        required: true
+        default: 'com.custom.mylauncher'
+        type: string
+      build_type:
+        description: 'APK variant (debug fast hai, release chhota/optimized)'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+      zip_file:
+        description: 'Optional: exact .zip filename in repo root (blank = auto-detect)'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Direct .apk ko GitHub Releases par publish karein'
+        required: false
+        default: true
+        type: boolean
+      verbose_logs:
+        description: 'Debug ke liye Gradle --info logs ON karein'
+        required: false
+        default: false
+        type: boolean
 
   push:
     branches:
       - main
       - master
     paths:
-      - '.github/workflows/blank.yml'
+      - '.github/workflows/build-apk.yml'
+      - '*.zip'
+      - 'app/**'
+      - 'gradle/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: grace-launcher-${{ github.ref }}
+  group: my-offline-launcher-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build official Grace Launcher debug APK
+    name: Build Clean Offline APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     env:
       JAVA_VERSION: '21'
-      ANDROID_PLATFORM: 'android-37'
+      ANDROID_API_LEVEL: '37'
       ANDROID_BUILD_TOOLS: '36.1.0'
+      CUSTOM_APP_NAME: ${{ inputs.app_name || 'My Launcher' }}
+      CUSTOM_APP_ID: ${{ inputs.app_id || 'com.custom.mylauncher' }}
+      INPUT_ZIP_FILE: ${{ inputs.zip_file || '' }}
+      BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
+      PUBLISH_RELEASE: ${{ (github.event_name != 'workflow_dispatch' || inputs.publish_release) && 'true' || 'false' }}
+      VERBOSE_LOGS: ${{ inputs.verbose_logs || false }}
+      SOURCE_DIR: '_extracted_src'
 
     steps:
-      - name: Initialize build diagnostics
+      - name: Initialize diagnostics
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p artifacts
+          mkdir -p artifacts/apk artifacts/diagnostics
           : > gradle-build.log
-          cat > artifacts/BUILD_INFO.txt <<'EOF'
-          Grace Launcher debug APK build
-          Source: https://github.com/Galaxy-rio/GraceLauncher
-          This file is retained even if setup fails before Gradle starts.
-          EOF
 
-      - name: Checkout official Grace Launcher source
+      - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          repository: Galaxy-rio/GraceLauncher
-          ref: ${{ github.event.inputs.source_ref || 'master' }}
-          path: source
           fetch-depth: 1
-          persist-credentials: false
+
+      - name: Locate or auto-extract source ZIP (no manual unzip needed)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT_DIR=""
+          SOURCE_DESC=""
+
+          if [[ -f "./gradlew" && -f "./app/build.gradle.kts" ]]; then
+            PROJECT_DIR="$(pwd)"
+            SOURCE_DESC="Repository root (unpacked)"
+          else
+            ZIP_PATH=""
+            if [[ -n "${INPUT_ZIP_FILE}" ]]; then
+              if [[ -f "./${INPUT_ZIP_FILE}" ]]; then
+                ZIP_PATH="./${INPUT_ZIP_FILE}"
+              else
+                echo "::error::Specified zip_file '${INPUT_ZIP_FILE}' not found in repo root."
+                ls -la
+                exit 1
+              fi
+            else
+              ZIP_PATH="$(find . -maxdepth 1 -type f -iname '*GraceLauncher*.zip' -print -quit 2>/dev/null || true)"
+              if [[ -z "${ZIP_PATH}" ]]; then
+                ZIP_PATH="$(find . -maxdepth 1 -type f -iname '*.zip' -print -quit 2>/dev/null || true)"
+              fi
+            fi
+
+            if [[ -z "${ZIP_PATH}" ]]; then
+              echo "::error::No source .zip or Android project found in repo root."
+              echo "Upload 'GraceLauncher-master (1).zip' to the root folder and re-run."
+              ls -la
+              exit 1
+            fi
+
+            echo "Found source ZIP: ${ZIP_PATH}"
+            rm -rf _extracted_src
+            mkdir -p _extracted_src
+            unzip -q "${ZIP_PATH}" -d _extracted_src
+
+            GRADLEW_FILE="$(find _extracted_src -maxdepth 4 -type f -name 'gradlew' -print -quit 2>/dev/null || true)"
+            if [[ -z "${GRADLEW_FILE}" ]]; then
+              echo "::error::Extracted ZIP '${ZIP_PATH}' does not contain gradlew."
+              find _extracted_src -maxdepth 3
+              exit 1
+            fi
+
+            PROJECT_DIR="$(cd "$(dirname "${GRADLEW_FILE}")" && pwd)"
+            SOURCE_DESC="Auto-extracted from ${ZIP_PATH#./}"
+          fi
+
+          test -f "${PROJECT_DIR}/gradlew"
+          test -f "${PROJECT_DIR}/gradle/wrapper/gradle-wrapper.properties"
+          test -f "${PROJECT_DIR}/gradle/wrapper/gradle-wrapper.jar"
+          test -f "${PROJECT_DIR}/settings.gradle.kts"
+          test -f "${PROJECT_DIR}/app/build.gradle.kts"
+          test -d "${PROJECT_DIR}/app/src"
+
+          chmod +x "${PROJECT_DIR}/gradlew"
+
+          APP_VERSION="$(grep -E 'versionName\s*=' "${PROJECT_DIR}/app/build.gradle.kts" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+          APP_VERSION="${APP_VERSION:-1.3.1}"
+
+          echo "SOURCE_DIR=${PROJECT_DIR}" >> "$GITHUB_ENV"
+          echo "SOURCE_DESC=${SOURCE_DESC}" >> "$GITHUB_ENV"
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
+
+          cat > artifacts/diagnostics/BUILD_INFO.txt <<EOF
+          Personal Offline Launcher Build
+          Source: ${SOURCE_DESC}
+          App Name: ${CUSTOM_APP_NAME}
+          Package ID: ${CUSTOM_APP_ID}
+          App Version: ${APP_VERSION}
+          Build Type: ${BUILD_TYPE}
+          EOF
+
+      - name: Apply personal branding and strip external links / internet permission
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import os
+          import re
+          from pathlib import Path
+          from xml.sax.saxutils import escape
+
+          src = Path(os.environ["SOURCE_DIR"])
+          app_name = os.environ.get("CUSTOM_APP_NAME", "My Launcher").strip() or "My Launcher"
+          app_id = os.environ.get("CUSTOM_APP_ID", "com.custom.mylauncher").strip() or "com.custom.mylauncher"
+
+          # Validate Android applicationId syntax cleanly
+          if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+", app_id):
+              raise SystemExit(f"Invalid app_id '{app_id}'. Use format like com.custom.mylauncher")
+
+          # 1. Update applicationId in app/build.gradle.kts (keep namespace intact for Kotlin imports)
+          gradle_file = src / "app/build.gradle.kts"
+          gradle_text = gradle_file.read_text(encoding="utf-8")
+          new_gradle, count = re.subn(
+              r'applicationId\s*=\s*"[^"]+"',
+              f'applicationId = "{app_id}"',
+              gradle_text,
+              count=1,
+          )
+          assert count == 1, "Failed to update applicationId in app/build.gradle.kts"
+          gradle_file.write_text(new_gradle, encoding="utf-8")
+          print(f"[OK] Updated applicationId -> {app_id}")
+
+          # 2. Update app_name across all res/values*/strings.xml files
+          xml_safe_name = escape(app_name).replace("'", "\\'")
+          updated_strings = 0
+          for sxml in sorted((src / "app/src/main/res").glob("values*/strings.xml")):
+              text = sxml.read_text(encoding="utf-8")
+              new_text, c = re.subn(
+                  r'(<string\s+name="app_name">)[^<]*(</string>)',
+                  rf'\g<1>{xml_safe_name}\g<2>',
+                  text,
+              )
+              if c > 0:
+                  sxml.write_text(new_text, encoding="utf-8")
+                  updated_strings += c
+          print(f"[OK] Updated app_name -> '{app_name}' in {updated_strings} strings.xml files")
+
+          # 3. Guarantee zero INTERNET permission in AndroidManifest.xml (strictly offline, no ads/tracking)
+          manifest_file = src / "app/src/main/AndroidManifest.xml"
+          manifest_text = manifest_file.read_text(encoding="utf-8")
+          if 'android.permission.INTERNET' not in manifest_text:
+              marker = 'android:name="android.permission.ACCESS_NETWORK_STATE"'
+              assert marker in manifest_text, "Expected ACCESS_NETWORK_STATE remove block in AndroidManifest.xml"
+              internet_remove = (
+                  '<uses-permission\n'
+                  '        android:name="android.permission.INTERNET"\n'
+                  '        tools:node="remove" />\n\n    '
+              )
+              manifest_text = manifest_text.replace(
+                  '<uses-permission\n        android:name="android.permission.ACCESS_NETWORK_STATE"',
+                  internet_remove + '<uses-permission\n        android:name="android.permission.ACCESS_NETWORK_STATE"',
+                  1,
+              )
+              manifest_file.write_text(manifest_text, encoding="utf-8")
+              print("[OK] Added tools:node=remove for android.permission.INTERNET")
+
+          # 4. Remove hardcoded external download URLs in LauncherScreen.kt
+          launcher_screen = src / "app/src/main/java/com/galaxyrio/gracelauncher/ui/LauncherScreen.kt"
+          ls_text = launcher_screen.read_text(encoding="utf-8")
+
+          ls_text, c1 = re.subn(
+              r'openSystemApp\(Intent\(Intent\.ACTION_VIEW,\s*"https://github\.com/breezy-weather/breezy-weather/releases"\.toUri\(\)\)\)',
+              'Toast.makeText(context, R.string.app_unavailable, Toast.LENGTH_SHORT).show()',
+              ls_text,
+          )
+          ls_text, c2 = re.subn(
+              r'getTasks\s*=\s*\{\s*openSystemApp\(Intent\(Intent\.ACTION_VIEW,\s*"https://tasks\.org"\.toUri\(\)\)\)\s*\}',
+              'getTasks = { Toast.makeText(context, R.string.app_unavailable, Toast.LENGTH_SHORT).show() }',
+              ls_text,
+          )
+          assert c1 == 1 and c2 == 1, f"LauncherScreen external URL replacements failed (c1={c1}, c2={c2})"
+          launcher_screen.write_text(ls_text, encoding="utf-8")
+          print("[OK] Disabled external breezy-weather and tasks.org URLs in LauncherScreen.kt")
+
+          # 5. Disable external website / URL launching inside LicenseSettings.kt
+          lic_file = src / "app/src/main/java/com/galaxyrio/gracelauncher/ui/settings/LicenseSettings.kt"
+          lic_text = lic_file.read_text(encoding="utf-8")
+          lic_text, c3 = re.subn(
+              r'uriHandler\.openUri\(url\)',
+              'Toast.makeText(context, R.string.licenses_link_unavailable, Toast.LENGTH_SHORT).show()',
+              lic_text,
+          )
+          lic_text, c4 = re.subn(
+              r'library\.website\?\.let\s*\{',
+              'if (false) library.website?.let {',
+              lic_text,
+          )
+          assert c3 == 1 and c4 == 1, f"LicenseSettings patch failed (c3={c3}, c4={c4})"
+          lic_file.write_text(lic_text, encoding="utf-8")
+          print("[OK] Disabled external website display and browser links in LicenseSettings.kt")
+          PYEOF
 
       - name: Set up JDK 21
         uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '21'
-          cache: gradle
+          java-version: ${{ env.JAVA_VERSION }}
 
-      # This action accepts Android SDK licenses. Do not run
-      # `yes | sdkmanager --licenses` separately: GitHub's bash shell
-      # enables pipefail, and `yes` can exit with SIGPIPE (141) after
-      # sdkmanager has already accepted every license.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
       - name: Set up Android SDK and accept licenses
         uses: android-actions/setup-android@v4
         with:
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
 
-      - name: Install required Android SDK packages
+      - name: Install Android SDK Platform 37 / 37.0 and Build-Tools 36.1.0
         shell: bash
         run: |
           set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+
+          SDK_LIST="$(sdkmanager --list 2>/dev/null || true)"
+          if printf '%s\n' "$SDK_LIST" | grep -Eq "(^|[[:space:]])platforms;android-${ANDROID_API_LEVEL}([[:space:]]|\|)"; then
+            PLATFORM_PKG="platforms;android-${ANDROID_API_LEVEL}"
+          elif printf '%s\n' "$SDK_LIST" | grep -Eq "(^|[[:space:]])platforms;android-${ANDROID_API_LEVEL}\.0([[:space:]]|\|)"; then
+            PLATFORM_PKG="platforms;android-${ANDROID_API_LEVEL}.0"
+          else
+            echo "::error::Could not find platforms;android-${ANDROID_API_LEVEL} or platforms;android-${ANDROID_API_LEVEL}.0"
+            printf '%s\n' "$SDK_LIST" | grep -E "platforms;android-3[5-9]" || true
+            exit 1
+          fi
+
+          echo "Resolved SDK platform package: ${PLATFORM_PKG}"
+          echo "RESOLVED_ANDROID_PLATFORM=${PLATFORM_PKG}" >> "$GITHUB_ENV"
+
           sdkmanager --install \
             "platform-tools" \
-            "platforms;${ANDROID_PLATFORM}" \
+            "${PLATFORM_PKG}" \
             "build-tools;${ANDROID_BUILD_TOOLS}"
 
-      - name: Verify source and build environment
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo '=== Java ==='
-          java --version
-          echo '=== Android SDK packages ==='
-          sdkmanager --list_installed
-          echo '=== Project files ==='
-          test -f source/gradlew
-          test -f source/gradle/wrapper/gradle-wrapper.properties
-          test -f source/settings.gradle.kts
-          test -f source/app/build.gradle.kts
-          test -d source/app/src
-          chmod +x source/gradlew
-          echo 'Source checkout and required files verified.'
+          if [[ -d "${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}.0" && ! -e "${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}" ]]; then
+            ln -sfn "${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}.0" "${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}"
+            echo "Created symlink: platforms/android-${ANDROID_API_LEVEL} -> platforms/android-${ANDROID_API_LEVEL}.0"
+          fi
 
-      - name: Build Grace Launcher debug APK
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+      - name: Build APK with Gradle
         id: build
         continue-on-error: true
         shell: bash
         run: |
           set -uo pipefail
-          cd source
+          ROOT_DIR="$(pwd)"
+          cd "${SOURCE_DIR}"
+
+          if [[ "${BUILD_TYPE}" == "release" ]]; then
+            GRADLE_TASK=":app:assembleRelease"
+          else
+            GRADLE_TASK=":app:assembleDebug"
+          fi
+
+          GRADLE_ARGS=(
+            --no-daemon
+            --stacktrace
+            --warning-mode all
+            "-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+          )
+          if [[ "${VERBOSE_LOGS}" == "true" ]]; then
+            GRADLE_ARGS+=(--info)
+          fi
+
+          echo "Running ./gradlew ${GRADLE_TASK}"
           set +e
-          ./gradlew --no-daemon --stacktrace --info --warning-mode all \
-            :app:assembleDebug 2>&1 | tee ../gradle-build.log
+          ./gradlew "${GRADLE_ARGS[@]}" "${GRADLE_TASK}" 2>&1 | tee "${ROOT_DIR}/gradle-build.log"
           GRADLE_EXIT_CODE=${PIPESTATUS[0]}
           set -e
+
           echo "exit_code=${GRADLE_EXIT_CODE}" >> "$GITHUB_OUTPUT"
           exit "${GRADLE_EXIT_CODE}"
 
-      - name: Find and prepare generated APK
+      - name: Prepare installable APK (auto-sign unsigned release APK)
         id: apk
         if: always()
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p artifacts
+          mkdir -p artifacts/apk artifacts/diagnostics
+          cp -f gradle-build.log artifacts/diagnostics/gradle-build.log 2>/dev/null || true
 
-          echo '=== APK files found ==='
-          if [[ -d source ]]; then
-            find source -type f -name '*.apk' -print | sort || true
-          fi
-
-          APK_PATH=''
-          if [[ -d source/app/build/outputs/apk ]]; then
-            APK_PATH="$(find source/app/build/outputs/apk -type f -path '*/debug/*.apk' -print -quit 2>/dev/null || true)"
-            if [[ -z "$APK_PATH" ]]; then
-              APK_PATH="$(find source/app/build/outputs/apk -type f -name '*.apk' -print -quit 2>/dev/null || true)"
+          APK_PATH=""
+          if [[ -n "${SOURCE_DIR}" && -d "${SOURCE_DIR}/app/build/outputs/apk" ]]; then
+            APK_PATH="$(find "${SOURCE_DIR}/app/build/outputs/apk/${BUILD_TYPE}" -type f -name '*.apk' -print -quit 2>/dev/null || true)"
+            if [[ -z "${APK_PATH}" ]]; then
+              APK_PATH="$(find "${SOURCE_DIR}/app/build/outputs/apk" -type f -name '*.apk' -print -quit 2>/dev/null || true)"
             fi
           fi
 
-          if [[ -n "$APK_PATH" && -s "$APK_PATH" ]]; then
-            VARIANT="$(basename "$(dirname "$APK_PATH")")"
-            OUTPUT_APK="artifacts/GraceLauncher-${VARIANT}.apk"
-            cp "$APK_PATH" "$OUTPUT_APK"
-            (cd artifacts && sha256sum "$(basename "$OUTPUT_APK")" > SHA256SUMS.txt)
-            echo 'created=true' >> "$GITHUB_OUTPUT"
-            echo "path=${OUTPUT_APK}" >> "$GITHUB_OUTPUT"
+          if [[ -n "${APK_PATH}" && -s "${APK_PATH}" ]]; then
+            SAFE_NAME="$(printf '%s' "${CUSTOM_APP_NAME}" | tr ' /' '--' | tr -cd 'A-Za-z0-9._-')"
+            SAFE_NAME="${SAFE_NAME:-MyLauncher}"
+            APK_FILENAME="${SAFE_NAME}-v${APP_VERSION:-1.3.1}-${BUILD_TYPE}.apk"
+            OUTPUT_APK="artifacts/apk/${APK_FILENAME}"
+
+            if [[ "${APK_PATH}" == *unsigned*.apk ]]; then
+              echo "Unsigned release APK detected; zipaligning and signing for direct installation."
+              keytool -genkeypair -v \
+                -keystore /tmp/ci-release.jks \
+                -storepass android \
+                -keypass android \
+                -alias ci-release \
+                -keyalg RSA -keysize 2048 -validity 3650 \
+                -dname "CN=Custom Launcher,OU=Personal,O=Local,L=NA,ST=NA,C=IN"
+
+              BUILD_TOOLS_DIR="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}"
+              "${BUILD_TOOLS_DIR}/zipalign" -p -f 4 "${APK_PATH}" /tmp/aligned.apk
+              "${BUILD_TOOLS_DIR}/apksigner" sign \
+                --ks /tmp/ci-release.jks \
+                --ks-pass pass:android \
+                --key-pass pass:android \
+                --ks-key-alias ci-release \
+                --out "${OUTPUT_APK}" \
+                /tmp/aligned.apk
+              "${BUILD_TOOLS_DIR}/apksigner" verify "${OUTPUT_APK}"
+            else
+              cp "${APK_PATH}" "${OUTPUT_APK}"
+            fi
+
+            (cd artifacts/apk && sha256sum "${APK_FILENAME}" > SHA256SUMS.txt)
             echo "APK_CREATED=true" >> "$GITHUB_ENV"
             echo "APK_PATH=${OUTPUT_APK}" >> "$GITHUB_ENV"
-            echo "APK copied to ${OUTPUT_APK}"
+            echo "APK_FILENAME=${APK_FILENAME}" >> "$GITHUB_ENV"
+            echo "Direct installable APK ready: ${OUTPUT_APK}"
           else
-            echo 'created=false' >> "$GITHUB_OUTPUT"
-            echo 'APK_CREATED=false' >> "$GITHUB_ENV"
-            echo 'No APK was found. Check the Gradle log and earlier setup steps.'
+            echo "APK_CREATED=false" >> "$GITHUB_ENV"
+            echo "No APK found. Check gradle-build.log in build-diagnostics."
           fi
 
-          echo '=== Build report files ==='
-          if [[ -d source ]]; then
-            find source -type f \( -path '*/build/reports/*' -o -name '*-report.html' \) -print | head -200 || true
-          fi
-          echo '=== APK output directories ==='
-          if [[ -d source/app/build/outputs ]]; then
-            find source/app/build/outputs -maxdepth 5 -type d -print || true
-          fi
-
-      - name: Upload APK and diagnostic files
-        if: always()
-        uses: actions/upload-artifact@v6
+      - name: Upload direct APK (no ZIP needed)
+        if: env.APK_CREATED == 'true'
+        uses: actions/upload-artifact@v7
         with:
-          name: GraceLauncher-build-${{ github.run_number }}
+          path: ${{ env.APK_PATH }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish direct APK to GitHub Releases
+        if: env.APK_CREATED == 'true' && env.PUBLISH_RELEASE == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_NAME="v${APP_VERSION:-1.3.1}-build-${GITHUB_RUN_NUMBER}"
+          RELEASE_TITLE="${CUSTOM_APP_NAME} v${APP_VERSION:-1.3.1} (${BUILD_TYPE} #${GITHUB_RUN_NUMBER})"
+          gh release create "${TAG_NAME}" \
+            "${APK_PATH}" \
+            "artifacts/apk/SHA256SUMS.txt" \
+            --title "${RELEASE_TITLE}" \
+            --notes "Offline personal APK build (no ads, no external links). Direct .apk download without unzipping."
+          echo "RELEASE_TAG=${TAG_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-diagnostics
           path: |
-            artifacts/
-            gradle-build.log
-            source/build/reports/
-            source/app/build/reports/
+            artifacts/diagnostics/
+            ${{ env.SOURCE_DIR }}/build/reports/
+            ${{ env.SOURCE_DIR }}/app/build/reports/
           if-no-files-found: warn
           retention-days: 14
 
       - name: Write build summary
         if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          GRADLE_EXIT_CODE: ${{ steps.build.outputs.exit_code }}
         shell: bash
         run: |
           {
-            echo '# Grace Launcher build report'
+            echo '# Personal Offline Launcher Build Summary'
             echo
-            echo '- Source: https://github.com/Galaxy-rio/GraceLauncher'
-            echo "- Source ref: ${{ github.event.inputs.source_ref || 'master' }}"
-            echo "- Java: ${JAVA_VERSION}"
-            echo "- Android platform: ${ANDROID_PLATFORM}"
-            echo "- Build Tools: ${ANDROID_BUILD_TOOLS}"
-            echo "- Gradle step outcome: ${{ steps.build.outcome }}"
-            echo "- Gradle exit code: ${{ steps.build.outputs.exit_code || 'not available (Gradle step may not have started)' }}"
+            echo "- App Name: \`${CUSTOM_APP_NAME}\`"
+            echo "- Package ID: \`${CUSTOM_APP_ID}\`"
+            echo "- Build Type: \`${BUILD_TYPE}\`"
+            echo "- Android Platform: \`${RESOLVED_ANDROID_PLATFORM:-not resolved}\`"
+            echo "- Gradle Outcome: \`${BUILD_OUTCOME}\` (exit code: \`${GRADLE_EXIT_CODE:-n/a}\`)"
             echo
-            if [[ "${APK_CREATED:-false}" == 'true' ]]; then
-              echo '## APK found'
+            if [[ "${APK_CREATED:-false}" == "true" ]]; then
+              echo "## Direct APK Ready (No Unzip)"
               echo
-              echo "- File: ${APK_PATH}"
-              echo '- SHA-256: `artifacts/SHA256SUMS.txt`'
+              echo "- **Direct Artifact:** \`${APK_FILENAME}\`"
+              if [[ -n "${RELEASE_TAG:-}" ]]; then
+                echo "- **GitHub Release:** \`${RELEASE_TAG}\` (Open **Releases** tab and download \`${APK_FILENAME}\`)"
+              fi
             else
-              echo '## APK not produced'
+              echo "## Build Failed"
               echo
-              echo 'Check the first failed step in the Actions log. If Gradle started, inspect `gradle-build.log` in the artifact.'
+              echo "Download \`build-diagnostics\` and check \`gradle-build.log\` for the first \`What went wrong:\` message."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Report final build result
+      - name: Verify final build status
         if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
         shell: bash
         run: |
-          BUILD_OUTCOME='${{ steps.build.outcome }}'
-          if [[ "$BUILD_OUTCOME" == 'skipped' ]]; then
-            echo 'Gradle did not start because an earlier setup step failed. Review the first failed step above.'
+          if [[ "${BUILD_OUTCOME}" == "skipped" ]]; then
+            echo "Gradle did not start because an earlier setup step failed."
             exit 1
           fi
-          if [[ "$BUILD_OUTCOME" != 'success' ]]; then
-            echo 'Gradle assembleDebug failed. Download gradle-build.log and inspect the first error before BUILD FAILED.'
+          if [[ "${BUILD_OUTCOME}" != "success" ]]; then
+            echo "Gradle build failed. Inspect gradle-build.log inside build-diagnostics."
             exit 1
           fi
-          if [[ "${APK_CREATED:-false}" != 'true' ]]; then
-            echo 'Gradle reported success, but no APK was found under app/build/outputs/apk.'
+          if [[ "${APK_CREATED:-false}" != "true" ]]; then
+            echo "Gradle finished, but no APK was produced."
             exit 1
           fi
-          echo 'Grace Launcher debug APK was built and prepared for upload.'
+          echo "Build complete! Direct APK (${APK_FILENAME}) is ready."
