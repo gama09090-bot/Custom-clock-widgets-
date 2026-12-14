@@ -179,7 +179,6 @@ jobs:
           app_name = os.environ.get("CUSTOM_APP_NAME", "My Launcher").strip() or "My Launcher"
           app_id = os.environ.get("CUSTOM_APP_ID", "com.custom.mylauncher").strip() or "com.custom.mylauncher"
 
-          # Validate Android applicationId syntax cleanly
           if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+", app_id):
               raise SystemExit(f"Invalid app_id '{app_id}'. Use format like com.custom.mylauncher")
 
@@ -283,7 +282,7 @@ jobs:
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
 
-      - name: Install Android SDK Platform 37 / 37.0 and Build-Tools 36.1.0
+      - name: Install Android SDK Platform 37 and Build-Tools 36.1.0 (cmdline-tools 22 & 23 compatible)
         shell: bash
         run: |
           set -euo pipefail
@@ -294,32 +293,86 @@ jobs:
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
 
-          SDK_LIST="$(sdkmanager --list 2>/dev/null || true)"
-          if printf '%s\n' "$SDK_LIST" | grep -Eq "(^|[[:space:]])platforms;android-${ANDROID_API_LEVEL}([[:space:]]|\|)"; then
-            PLATFORM_PKG="platforms;android-${ANDROID_API_LEVEL}"
-          elif printf '%s\n' "$SDK_LIST" | grep -Eq "(^|[[:space:]])platforms;android-${ANDROID_API_LEVEL}\.0([[:space:]]|\|)"; then
-            PLATFORM_PKG="platforms;android-${ANDROID_API_LEVEL}.0"
+          echo "=== SDK location & tools ==="
+          echo "SDK_ROOT=${SDK_ROOT}"
+          command -v sdkmanager || true
+          command -v android || true
+          echo "=== Existing platforms ==="
+          ls -la "${SDK_ROOT}/platforms" 2>/dev/null || true
+          echo "=== Existing build-tools ==="
+          ls -la "${SDK_ROOT}/build-tools" 2>/dev/null || true
+
+          # Helper that works on both legacy sdkmanager (semicolon syntax) and new cmdline-tools 23+ android CLI (slash syntax)
+          install_pkg() {
+            local semi_pkg="$1"
+            local slash_pkg="${semi_pkg//;//}"
+            echo "Trying to install: ${semi_pkg} (or ${slash_pkg})"
+            if command -v sdkmanager >/dev/null 2>&1; then
+              if sdkmanager --sdk_root="${SDK_ROOT}" --install "${semi_pkg}"; then
+                return 0
+              fi
+              if sdkmanager --sdk_root="${SDK_ROOT}" "${semi_pkg}"; then
+                return 0
+              fi
+            fi
+            if command -v android >/dev/null 2>&1; then
+              if android --sdk="${SDK_ROOT}" sdk install "${slash_pkg}"; then
+                return 0
+              fi
+              if android sdk install "${slash_pkg}"; then
+                return 0
+              fi
+            fi
+            return 1
+          }
+
+          # 1. Ensure Build-Tools 36.1.0 is installed
+          if [[ ! -d "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}" ]]; then
+            echo "Installing Build-Tools ${ANDROID_BUILD_TOOLS}..."
+            install_pkg "build-tools;${ANDROID_BUILD_TOOLS}"
           else
-            echo "::error::Could not find platforms;android-${ANDROID_API_LEVEL} or platforms;android-${ANDROID_API_LEVEL}.0"
-            printf '%s\n' "$SDK_LIST" | grep -E "platforms;android-3[5-9]" || true
-            exit 1
+            echo "Build-Tools ${ANDROID_BUILD_TOOLS} already present."
           fi
 
-          echo "Resolved SDK platform package: ${PLATFORM_PKG}"
-          echo "RESOLVED_ANDROID_PLATFORM=${PLATFORM_PKG}" >> "$GITHUB_ENV"
+          # 2. Ensure Android API 37 platform (android-37 or android-37.0) is installed
+          if [[ -f "${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}/android.jar" || -f "${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}.0/android.jar" ]]; then
+            echo "Android API ${ANDROID_API_LEVEL} platform already present on disk."
+          else
+            echo "Installing Android API ${ANDROID_API_LEVEL} platform..."
+            if ! install_pkg "platforms;android-${ANDROID_API_LEVEL}.0"; then
+              echo "platforms;android-${ANDROID_API_LEVEL}.0 failed; trying platforms;android-${ANDROID_API_LEVEL}..."
+              install_pkg "platforms;android-${ANDROID_API_LEVEL}"
+            fi
+          fi
 
-          sdkmanager --install \
-            "platform-tools" \
-            "${PLATFORM_PKG}" \
-            "build-tools;${ANDROID_BUILD_TOOLS}"
-
+          # 3. Create compatibility symlink AFTER install if SDK installed android-37.0
           if [[ -d "${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}.0" && ! -e "${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}" ]]; then
             ln -sfn "${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}.0" "${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}"
             echo "Created symlink: platforms/android-${ANDROID_API_LEVEL} -> platforms/android-${ANDROID_API_LEVEL}.0"
           fi
 
+          # 4. Verify required SDK files exist before Gradle runs
+          echo "=== Final platforms ==="
+          ls -la "${SDK_ROOT}/platforms"
+          echo "=== Final build-tools ==="
+          ls -la "${SDK_ROOT}/build-tools"
+
+          if [[ ! -f "${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}/android.jar" ]]; then
+            echo "::error::android.jar not found at ${SDK_ROOT}/platforms/android-${ANDROID_API_LEVEL}/android.jar"
+            exit 1
+          fi
+          if [[ ! -d "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}" ]]; then
+            echo "::error::Build-Tools not found at ${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}"
+            exit 1
+          fi
+
+          echo "RESOLVED_ANDROID_PLATFORM=android-${ANDROID_API_LEVEL}" >> "$GITHUB_ENV"
+
+          # Accept any remaining licenses safely (ignores deprecation notice on cmdline-tools 23+)
           set +o pipefail
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          if command -v sdkmanager >/dev/null 2>&1; then
+            yes | sdkmanager --sdk_root="${SDK_ROOT}" --licenses >/dev/null 2>&1 || true
+          fi
           set -o pipefail
 
       - name: Build APK with Gradle
